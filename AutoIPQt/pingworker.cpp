@@ -22,14 +22,36 @@
 #pragma comment(lib, "iphlpapi.lib")
 #pragma comment(lib, "ws2_32.lib")
 
-// ---- 网段与适配器 ----
-#define SCAN_FIRST 1
-#define SCAN_LAST 253
 static const char *ADAPTER_NAME = "以太网";
-static const int IP0 = 10, IP1 = 172, IP2 = 201;
-static const int MASK0 = 255, MASK1 = 255, MASK2 = 254, MASK3 = 0;
-static const int GW0 = 10, GW1 = 172, GW2 = 201, GW3 = 254;
-static const int DNS0 = 10, DNS1 = 1, DNS2 = 0, DNS3 = 62;
+
+const QVector<NetProfile>& PingWorker::profiles() {
+    static const QVector<NetProfile> data = [] {
+        QVector<NetProfile> v;
+
+        NetProfile cls;
+        cls.name = QStringLiteral("教室");
+        cls.ip0 = 10; cls.ip1 = 172; cls.ip2 = 201;
+        cls.mask0 = 255; cls.mask1 = 255; cls.mask2 = 254; cls.mask3 = 0;
+        cls.gw0 = 10; cls.gw1 = 172; cls.gw2 = 201; cls.gw3 = 254;
+        cls.dns = QStringList() << "10.1.0.62";
+        cls.scanFirst = 1; cls.scanLast = 253;
+        cls.arpProbe = true;
+        v.append(cls);
+
+        NetProfile lab;
+        lab.name = QStringLiteral("实训室");
+        lab.ip0 = 10; lab.ip1 = 18; lab.ip2 = 5;
+        lab.mask0 = 255; lab.mask1 = 255; lab.mask2 = 255; lab.mask3 = 0;
+        lab.gw0 = 10; lab.gw1 = 18; lab.gw2 = 5; lab.gw3 = 1;
+        lab.dns = QStringList() << "223.5.5.5" << "223.6.6.6";
+        lab.scanFirst = 2; lab.scanLast = 253;
+        lab.arpProbe = false;
+        v.append(lab);
+
+        return v;
+    }();
+    return data;
+}
 
 // ---- 探测策略 ----
 // 不再全段扫描：教室网关会替全网段代答 ARP，而且有速率限制。
@@ -66,15 +88,15 @@ static const char *VERIFY_HOST_IP = "110.242.74.102";
 
 // ------------------------------------------------------------------
 
-static DWORD ipOf(int last) {
+DWORD PingWorker::ipOf(int last) const {
     char buf[32];
-    sprintf(buf, "%d.%d.%d.%d", IP0, IP1, IP2, last);
+    sprintf(buf, "%d.%d.%d.%d", m_profile.ip0, m_profile.ip1, m_profile.ip2, last);
     return inet_addr(buf);
 }
 
-static DWORD gatewayIp() {
+DWORD PingWorker::gatewayIp() const {
     char buf[32];
-    sprintf(buf, "%d.%d.%d.%d", GW0, GW1, GW2, GW3);
+    sprintf(buf, "%d.%d.%d.%d", m_profile.gw0, m_profile.gw1, m_profile.gw2, m_profile.gw3);
     return inet_addr(buf);
 }
 
@@ -123,7 +145,7 @@ static bool findAdapter(const QString &name, DWORD &ifIndex, BYTE mac[8], ULONG 
 
 // ------------------------------------------------------------------
 
-PingWorker::PingWorker(QObject *parent) : QThread(parent) {}
+PingWorker::PingWorker(QObject *parent) : QThread(parent), m_profile(profiles().first()) {}
 
 PingWorker::~PingWorker() {
     if (isRunning()) {
@@ -132,16 +154,28 @@ PingWorker::~PingWorker() {
     }
 }
 
-QString PingWorker::configSummary() {
+void PingWorker::reset() {
+    QMutexLocker locker(&m_mutex);
+    m_cancelled.store(false);
+    m_waiting = false;
+    m_keep = false;
+}
+
+void PingWorker::setProfile(const NetProfile &profile) {
+    m_profile = profile;
+}
+
+QString PingWorker::configSummary(const NetProfile &profile) {
     auto ip = [](int a, int b, int c, int d) {
         return QString("%1.%2.%3.%4").arg(a).arg(b).arg(c).arg(d);
     };
-    return QString("适配器: %1  |  IP段: %2.%3.%4.x  |  掩码: %5\n网关: %6  |  DNS: %7")
+    return QString("环境: %1  |  适配器: %2  |  IP段: %3.%4.%5.x  |  掩码: %6\n网关: %7  |  DNS: %8")
+        .arg(profile.name)
         .arg(QString::fromUtf8(ADAPTER_NAME))
-        .arg(IP0).arg(IP1).arg(IP2)
-        .arg(ip(MASK0, MASK1, MASK2, MASK3))
-        .arg(ip(GW0, GW1, GW2, GW3))
-        .arg(ip(DNS0, DNS1, DNS2, DNS3));
+        .arg(profile.ip0).arg(profile.ip1).arg(profile.ip2)
+        .arg(ip(profile.mask0, profile.mask1, profile.mask2, profile.mask3))
+        .arg(ip(profile.gw0, profile.gw1, profile.gw2, profile.gw3))
+        .arg(profile.dns.join(", "));
 }
 
 void PingWorker::answer(bool keep) {
@@ -222,19 +256,28 @@ bool PingWorker::runNetsh(const QString &cmd) {
 }
 
 bool PingWorker::setIP(int newLast) {
-    QString addrCmd = QString("netsh interface ip set address name=\"%1\" source=static addr=%2.%3.%4.%5 mask=%6.%7.%8.%9 gateway=%10.%11.%12.%13 gwmetric=1")
+    QString addrCmd = QString("netsh interface ip set address name=\"%1\" source=static addr=%2 mask=%3 gateway=%4 gwmetric=1")
         .arg(QString::fromUtf8(ADAPTER_NAME))
-        .arg(IP0).arg(IP1).arg(IP2).arg(newLast)
-        .arg(MASK0).arg(MASK1).arg(MASK2).arg(MASK3)
-        .arg(GW0).arg(GW1).arg(GW2).arg(GW3);
+        .arg(ipToString(ipOf(newLast)))
+        .arg(QString("%1.%2.%3.%4").arg(m_profile.mask0).arg(m_profile.mask1).arg(m_profile.mask2).arg(m_profile.mask3))
+        .arg(ipToString(gatewayIp()));
     bool ok = runNetsh(addrCmd);
     emit logMessage(QString("设置IP: %1").arg(ok ? "成功" : "失败"), ok ? "#4ade80" : "#f87171");
 
-    QString dnsCmd = QString("netsh interface ip set dns name=\"%1\" source=static addr=%2.%3.%4.%5 register=primary")
-        .arg(QString::fromUtf8(ADAPTER_NAME))
-        .arg(DNS0).arg(DNS1).arg(DNS2).arg(DNS3);
-    runNetsh(dnsCmd);
-    emit logMessage("设置DNS: 完成", "#4ade80");
+    if (!m_profile.dns.isEmpty()) {
+        QString dnsCmd = QString("netsh interface ip set dns name=\"%1\" source=static addr=%2 register=primary")
+            .arg(QString::fromUtf8(ADAPTER_NAME))
+            .arg(m_profile.dns.at(0));
+        runNetsh(dnsCmd);
+        for (int i = 1; i < m_profile.dns.size(); ++i) {
+            QString addCmd = QString("netsh interface ip add dns name=\"%1\" addr=%2 index=%3")
+                .arg(QString::fromUtf8(ADAPTER_NAME))
+                .arg(m_profile.dns.at(i))
+                .arg(i + 1);
+            runNetsh(addCmd);
+        }
+    }
+    emit logMessage(QString("设置DNS: 完成 (%1)").arg(m_profile.dns.join(", ")), "#4ade80");
     return ok;
 }
 
@@ -431,13 +474,19 @@ int PingWorker::verifyBaidu() {
 
 void PingWorker::run() {
     emit logMessage("=== 自动设IP 启动 ===", "#60a5fa");
+    emit logMessage(QString("环境: %1").arg(m_profile.name), "#60a5fa");
     emit logMessage(QString("适配器: %1").arg(QString::fromUtf8(ADAPTER_NAME)), "#a0a0a0");
-    emit logMessage(QString("IP段: %1.%2.%3.x (只改最后一位)").arg(IP0).arg(IP1).arg(IP2), "#a0a0a0");
-    emit logMessage(QString("掩码: %1.%2.%3.%4").arg(MASK0).arg(MASK1).arg(MASK2).arg(MASK3), "#a0a0a0");
-    emit logMessage(QString("网关: %1.%2.%3.%4").arg(GW0).arg(GW1).arg(GW2).arg(GW3), "#a0a0a0");
-    emit logMessage(QString("DNS:  %1.%2.%3.%4").arg(DNS0).arg(DNS1).arg(DNS2).arg(DNS3), "#a0a0a0");
-    emit logMessage(QString("探测: ARP 为主, ping%1包兜底 (任一有响应即视为占用)").arg(PING_FALLBACK_COUNT), "#a0a0a0");
-    emit logMessage(QString("策略: 每批随机抽 %1 个地址, 有空闲的就试, 全占用再抽下一批").arg(BATCH_SIZE), "#a0a0a0");
+    emit logMessage(QString("IP段: %1.%2.%3.x (只改最后一位)").arg(m_profile.ip0).arg(m_profile.ip1).arg(m_profile.ip2), "#a0a0a0");
+    emit logMessage(QString("掩码: %1.%2.%3.%4").arg(m_profile.mask0).arg(m_profile.mask1).arg(m_profile.mask2).arg(m_profile.mask3), "#a0a0a0");
+    emit logMessage(QString("网关: %1.%2.%3.%4").arg(m_profile.gw0).arg(m_profile.gw1).arg(m_profile.gw2).arg(m_profile.gw3), "#a0a0a0");
+    emit logMessage(QString("DNS:  %1").arg(m_profile.dns.join(", ")), "#a0a0a0");
+    if (m_profile.arpProbe) {
+        emit logMessage(QString("探测: ARP 为主, ping%1包兜底 (任一有响应即视为占用)").arg(PING_FALLBACK_COUNT), "#a0a0a0");
+        emit logMessage(QString("策略: 每批随机抽 %1 个地址, 有空闲的就试, 全占用再抽下一批").arg(BATCH_SIZE), "#a0a0a0");
+    } else {
+        emit logMessage("探测: 该网段网关会代答 ARP, 跳过预探测直接试配, 由 Windows DAD 判定冲突", "#a0a0a0");
+        emit logMessage("策略: 每次随机抽一个地址设置, DAD 通过即使用, 冲突则换下一个", "#a0a0a0");
+    }
     emit logMessage(QString("等待: 地址生效后主动检查 链路/地址DAD/路由/网关ARP, 全就绪才测丢包"), "#a0a0a0");
     emit logMessage(QString("验证: 网关%1包 → 外网%2包").arg(GW_CHECK_COUNT).arg(VERIFY_COUNT), "#a0a0a0");
     emit logMessage("", "#a0a0a0");
@@ -461,12 +510,16 @@ void PingWorker::run() {
     bool success = false;
     int finalLast = 0;
     DWORD gwIp = gatewayIp();
+    const bool arpMode = m_profile.arpProbe;
+    const int scanFirst = m_profile.scanFirst;
+    const int scanLast = m_profile.scanLast;
+    const int span = scanLast - scanFirst + 1;
 
     while (!success && attempts < MAX_ATTEMPTS) {
         if (m_cancelled.load()) break;
 
         // 队列空了就抽新的一批
-        if (queue.isEmpty()) {
+        if (arpMode && queue.isEmpty()) {
             if (batch >= MAX_BATCHES) {
                 emit logMessage(QString("\n*** 已抽满 %1 批仍无可用地址 ***").arg(MAX_BATCHES), "#f87171");
                 break;
@@ -475,9 +528,8 @@ void PingWorker::run() {
 
             QVector<int> picks;
             int guard = 0;
-            const int span = SCAN_LAST - SCAN_FIRST + 1;
             while (picks.size() < BATCH_SIZE && guard++ < 5000) {
-                int last = SCAN_FIRST + int(QRandomGenerator::global()->bounded(span));
+                int last = scanFirst + int(QRandomGenerator::global()->bounded(span));
                 if (probed.contains(last)) continue;
                 probed.insert(last);
                 picks.append(last);
@@ -554,7 +606,24 @@ void PingWorker::run() {
             emit progress(18, QString("第 %1 批待试 %2 个").arg(batch).arg(queue.size()));
         }
 
-        int tryLast = queue.takeFirst();
+        int tryLast = 0;
+        if (arpMode) {
+            tryLast = queue.takeFirst();
+        } else {
+            int guard = 0;
+            while (guard++ < 5000) {
+                int last = scanFirst + int(QRandomGenerator::global()->bounded(span));
+                if (probed.contains(last)) continue;
+                probed.insert(last);
+                tryLast = last;
+                break;
+            }
+            if (tryLast == 0) {
+                emit logMessage(QString("\n*** 网段内 %1 个地址都已尝试 ***").arg(span), "#f87171");
+                break;
+            }
+            emit logMessage(QString("\n--- 第 %1 次尝试: 随机抽取 .%2 (DAD 判定冲突) ---").arg(attempts + 1).arg(tryLast), "#60a5fa");
+        }
         ++attempts;
         DWORD tryIp = ipOf(tryLast);
         QString tryStr = ipToString(tryIp);
@@ -656,10 +725,11 @@ void PingWorker::run() {
 
     if (success) {
         emit logMessage("\n=== 设置完成 ===", "#4ade80");
-        emit logMessage(QString("新IP:  %1.%2.%3.%4").arg(IP0).arg(IP1).arg(IP2).arg(finalLast), "#4ade80");
-        emit logMessage(QString("掩码:  %1.%2.%3.%4").arg(MASK0).arg(MASK1).arg(MASK2).arg(MASK3), "#4ade80");
-        emit logMessage(QString("网关:  %1.%2.%3.%4").arg(GW0).arg(GW1).arg(GW2).arg(GW3), "#4ade80");
-        emit logMessage(QString("DNS:   %1.%2.%3.%4").arg(DNS0).arg(DNS1).arg(DNS2).arg(DNS3), "#4ade80");
+        emit logMessage(QString("环境:  %1").arg(m_profile.name), "#4ade80");
+        emit logMessage(QString("新IP:  %1").arg(ipToString(ipOf(finalLast))), "#4ade80");
+        emit logMessage(QString("掩码:  %1.%2.%3.%4").arg(m_profile.mask0).arg(m_profile.mask1).arg(m_profile.mask2).arg(m_profile.mask3), "#4ade80");
+        emit logMessage(QString("网关:  %1.%2.%3.%4").arg(m_profile.gw0).arg(m_profile.gw1).arg(m_profile.gw2).arg(m_profile.gw3), "#4ade80");
+        emit logMessage(QString("DNS:   %1").arg(m_profile.dns.join(", ")), "#4ade80");
         emit progress(100, "完成");
     } else {
         emit logMessage("\n*** 未能找到稳定可用IP, 请重试 ***", "#f87171");

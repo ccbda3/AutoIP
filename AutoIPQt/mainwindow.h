@@ -34,8 +34,11 @@ private:
     QThread *m_workerThread;
     PingWorker *m_worker;
     bool m_done;
+    int m_profileIndex;
 
     void setupUI();
     void startWork();
+    void restartWork();
+    void onProfileClicked(int index);
     void appendLog(const QString &msg, const QString &color = "#e0e0e0");
 };

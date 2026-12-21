@@ -2,10 +2,23 @@
 
 #include <QThread>
 #include <QString>
+#include <QStringList>
+#include <QVector>
 #include <QMutex>
 #include <QWaitCondition>
 #include <windows.h>
 #include <atomic>
+
+struct NetProfile {
+    QString name;
+    int ip0, ip1, ip2;
+    int mask0, mask1, mask2, mask3;
+    int gw0, gw1, gw2, gw3;
+    QStringList dns;
+    int scanFirst;
+    int scanLast;
+    bool arpProbe;
+};
 
 class PingWorker : public QThread {
     Q_OBJECT
@@ -19,10 +32,12 @@ public:
         m_cond.wakeAll();
     }
 
+    void reset();
     void answer(bool keep);
+    void setProfile(const NetProfile &profile);
 
-    // 供界面显示用，避免网段参数在两处各写一份
-    static QString configSummary();
+    static const QVector<NetProfile>& profiles();
+    static QString configSummary(const NetProfile &profile);
 
 protected:
     void run() override;
@@ -39,14 +54,16 @@ private:
     QWaitCondition m_cond;
     bool m_waiting = false;
     bool m_keep = false;
+    NetProfile m_profile;
 
-    // --- 探测 ---
+    DWORD ipOf(int last) const;
+    DWORD gatewayIp() const;
+
     bool arpProbe(DWORD ip, BYTE mac[6]);
     int  pingCount(DWORD ip, int count, int timeoutMs, int intervalMs);
     bool queryAdapter(const QString &name, DWORD &ifIndex, BYTE mac[8], ULONG &macLen);
     void purgeNeighbor(DWORD ifIndex, DWORD ip);
 
-    // --- 配置与验证 ---
     bool runNetsh(const QString &cmd);
     bool setIP(int newLast);
     bool localHasAddress(DWORD target);

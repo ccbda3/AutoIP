@@ -8,16 +8,26 @@
 #include <QScrollBar>
 #include <QMessageBox>
 #include <QAbstractButton>
+#include <QButtonGroup>
+#include <QSettings>
+#include <QCoreApplication>
 
 MainWindow::MainWindow(QWidget *parent)
-    : QMainWindow(parent), m_worker(nullptr), m_done(false)
+    : QMainWindow(parent), m_worker(nullptr), m_done(false), m_profileIndex(0)
 {
+    QSettings settings("AutoIP", "AutoIP");
+    m_profileIndex = settings.value("profile", 0).toInt();
+    if (m_profileIndex < 0 || m_profileIndex >= PingWorker::profiles().size()) {
+        m_profileIndex = 0;
+    }
+
     setWindowTitle("AutoIP - 自动设IP");
     setWindowIcon(QIcon(":/icons/autoip.ico"));
-    setFixedSize(620, 560);
+    setFixedSize(620, 610);
     setupUI();
 
     m_worker = new PingWorker();
+    m_worker->setProfile(PingWorker::profiles().at(m_profileIndex));
     m_worker->moveToThread(new QThread(this));
     m_workerThread = qobject_cast<QThread*>(m_worker->thread());
 
@@ -41,6 +51,48 @@ void MainWindow::setupUI() {
     layout->setContentsMargins(16, 16, 16, 16);
     layout->setSpacing(8);
 
+    QHBoxLayout *profileLayout = new QHBoxLayout();
+    profileLayout->setSpacing(8);
+    QLabel *envLabel = new QLabel("环境:", this);
+    envLabel->setStyleSheet("QLabel { color: #94a3b8; font-size: 13px; }");
+    profileLayout->addWidget(envLabel);
+
+    QButtonGroup *profileGroup = new QButtonGroup(this);
+    profileGroup->setExclusive(true);
+    const auto &profiles = PingWorker::profiles();
+    for (int i = 0; i < profiles.size(); ++i) {
+        QPushButton *btn = new QPushButton(profiles.at(i).name, this);
+        btn->setCheckable(true);
+        btn->setCursor(Qt::PointingHandCursor);
+        btn->setChecked(i == m_profileIndex);
+        btn->setStyleSheet(
+            "QPushButton {"
+            "  background-color: #1e293b;"
+            "  color: #94a3b8;"
+            "  border: 1px solid #334155;"
+            "  border-radius: 6px;"
+            "  padding: 6px 20px;"
+            "  font-size: 13px;"
+            "  min-width: 90px;"
+            "}"
+            "QPushButton:hover {"
+            "  background-color: #334155;"
+            "  color: #e0e0e0;"
+            "}"
+            "QPushButton:checked {"
+            "  background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #3b82f6, stop:1 #8b5cf6);"
+            "  color: white;"
+            "  border: none;"
+            "  font-weight: bold;"
+            "}"
+        );
+        profileGroup->addButton(btn, i);
+        profileLayout->addWidget(btn);
+    }
+    profileLayout->addStretch();
+    connect(profileGroup, QOverload<int>::of(&QButtonGroup::idClicked), this, &MainWindow::onProfileClicked);
+    layout->addLayout(profileLayout);
+
     m_infoLabel = new QLabel(this);
     m_infoLabel->setWordWrap(true);
     m_infoLabel->setStyleSheet(
@@ -52,7 +104,7 @@ void MainWindow::setupUI() {
         "  font-size: 12px;"
         "}"
     );
-    m_infoLabel->setText(PingWorker::configSummary());
+    m_infoLabel->setText(PingWorker::configSummary(profiles.at(m_profileIndex)));
     layout->addWidget(m_infoLabel);
 
     m_log = new QTextEdit(this);
@@ -123,14 +175,7 @@ void MainWindow::setupUI() {
         "}"
     );
     m_retryBtn->setEnabled(false);
-    connect(m_retryBtn, &QPushButton::clicked, this, [this]() {
-        m_log->clear();
-        m_progress->setValue(0);
-        m_done = false;
-        m_closeBtn->setEnabled(false);
-        m_retryBtn->setEnabled(false);
-        startWork();
-    });
+    connect(m_retryBtn, &QPushButton::clicked, this, &MainWindow::restartWork);
     btnLayout->addWidget(m_retryBtn);
 
     m_closeBtn = new QPushButton("关闭", this);
@@ -167,12 +212,34 @@ void MainWindow::setupUI() {
 void MainWindow::startWork() {
     m_done = false;
     if (m_worker) {
-        if (m_worker->isRunning()) {
-            m_worker->cancel();
-            m_worker->wait(5000);
-        }
+        m_worker->setProfile(PingWorker::profiles().at(m_profileIndex));
+        m_worker->reset();
         m_worker->start();
     }
+}
+
+void MainWindow::restartWork() {
+    if (m_worker && m_worker->isRunning()) {
+        m_worker->cancel();
+        m_worker->wait(8000);
+        QCoreApplication::processEvents();
+    }
+    m_infoLabel->setText(PingWorker::configSummary(PingWorker::profiles().at(m_profileIndex)));
+    m_log->clear();
+    m_progress->setValue(0);
+    m_done = false;
+    m_closeBtn->setEnabled(false);
+    m_closeBtn->setText("关闭");
+    m_retryBtn->setEnabled(false);
+    m_statusLabel->setText("准备中...");
+    startWork();
+}
+
+void MainWindow::onProfileClicked(int index) {
+    if (index == m_profileIndex) return;
+    m_profileIndex = index;
+    QSettings("AutoIP", "AutoIP").setValue("profile", index);
+    restartWork();
 }
 
 void MainWindow::onLogMessage(const QString &msg, const QString &color) {
