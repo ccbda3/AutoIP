@@ -47,14 +47,15 @@ MainWindow::~MainWindow() {
 
 void MainWindow::setupUI() {
     QWidget *central = new QWidget(this);
+    central->setObjectName("central");
     QVBoxLayout *layout = new QVBoxLayout(central);
-    layout->setContentsMargins(16, 16, 16, 16);
-    layout->setSpacing(8);
+    layout->setContentsMargins(20, 18, 20, 18);
+    layout->setSpacing(12);
 
     QHBoxLayout *profileLayout = new QHBoxLayout();
     profileLayout->setSpacing(8);
-    QLabel *envLabel = new QLabel("环境:", this);
-    envLabel->setStyleSheet("QLabel { color: #94a3b8; font-size: 13px; }");
+    QLabel *envLabel = new QLabel("环境", this);
+    envLabel->setStyleSheet("QLabel { color: #374151; font-size: 13px; font-weight: 600; }");
     profileLayout->addWidget(envLabel);
 
     QButtonGroup *profileGroup = new QButtonGroup(this);
@@ -67,23 +68,24 @@ void MainWindow::setupUI() {
         btn->setChecked(i == m_profileIndex);
         btn->setStyleSheet(
             "QPushButton {"
-            "  background-color: #1e293b;"
-            "  color: #94a3b8;"
-            "  border: 1px solid #334155;"
-            "  border-radius: 6px;"
+            "  background-color: #ffffff;"
+            "  color: #374151;"
+            "  border: 1px solid #c4ccd6;"
+            "  border-radius: 3px;"
             "  padding: 6px 20px;"
             "  font-size: 13px;"
-            "  min-width: 90px;"
+            "  min-width: 88px;"
             "}"
             "QPushButton:hover {"
-            "  background-color: #334155;"
-            "  color: #e0e0e0;"
+            "  background-color: #f2f5f9;"
+            "  border-color: #245a9a;"
+            "  color: #245a9a;"
             "}"
             "QPushButton:checked {"
-            "  background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #3b82f6, stop:1 #8b5cf6);"
-            "  color: white;"
-            "  border: none;"
-            "  font-weight: bold;"
+            "  background-color: #245a9a;"
+            "  color: #ffffff;"
+            "  border: 1px solid #245a9a;"
+            "  font-weight: 600;"
             "}"
         );
         profileGroup->addButton(btn, i);
@@ -97,10 +99,11 @@ void MainWindow::setupUI() {
     m_infoLabel->setWordWrap(true);
     m_infoLabel->setStyleSheet(
         "QLabel {"
-        "  background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #1e293b, stop:1 #0f172a);"
-        "  color: #94a3b8;"
-        "  padding: 10px;"
-        "  border-radius: 6px;"
+        "  background-color: #ffffff;"
+        "  color: #374151;"
+        "  border: 1px solid #d5dbe3;"
+        "  padding: 10px 12px;"
+        "  border-radius: 3px;"
         "  font-size: 12px;"
         "}"
     );
@@ -111,13 +114,15 @@ void MainWindow::setupUI() {
     m_log->setReadOnly(true);
     m_log->setStyleSheet(
         "QTextEdit {"
-        "  background-color: #0f0f0f;"
-        "  color: #e0e0e0;"
-        "  border: 1px solid #2d2d2d;"
-        "  border-radius: 6px;"
-        "  padding: 8px;"
+        "  background-color: #ffffff;"
+        "  color: #1f2937;"
+        "  border: 1px solid #d5dbe3;"
+        "  border-radius: 3px;"
+        "  padding: 10px;"
         "  font-family: Consolas, 'Courier New', monospace;"
-        "  font-size: 13px;"
+        "  font-size: 12px;"
+        "  selection-background-color: #bcd3ee;"
+        "  selection-color: #1f2937;"
         "}"
     );
     layout->addWidget(m_log, 1);
@@ -125,9 +130,9 @@ void MainWindow::setupUI() {
     m_statusLabel = new QLabel("准备中...", this);
     m_statusLabel->setStyleSheet(
         "QLabel {"
-        "  color: #94a3b8;"
+        "  color: #5b6573;"
         "  font-size: 12px;"
-        "  padding-left: 4px;"
+        "  padding-left: 2px;"
         "}"
     );
     layout->addWidget(m_statusLabel);
@@ -138,16 +143,17 @@ void MainWindow::setupUI() {
     m_progress->setTextVisible(true);
     m_progress->setStyleSheet(
         "QProgressBar {"
-        "  background-color: #1e1e2e;"
-        "  border: 1px solid #2d2d2d;"
-        "  border-radius: 6px;"
+        "  background-color: #e9edf2;"
+        "  border: 1px solid #d5dbe3;"
+        "  border-radius: 3px;"
         "  text-align: center;"
-        "  color: #e0e0e0;"
-        "  height: 24px;"
+        "  color: #1f2937;"
+        "  height: 20px;"
+        "  font-size: 12px;"
         "}"
         "QProgressBar::chunk {"
-        "  background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #3b82f6, stop:1 #8b5cf6);"
-        "  border-radius: 5px;"
+        "  background-color: #245a9a;"
+        "  border-radius: 2px;"
         "}"
     );
     layout->addWidget(m_progress);
@@ -158,20 +164,22 @@ void MainWindow::setupUI() {
     m_retryBtn = new QPushButton("重试", this);
     m_retryBtn->setStyleSheet(
         "QPushButton {"
-        "  background-color: #1e293b;"
-        "  color: #94a3b8;"
-        "  border: 1px solid #334155;"
-        "  border-radius: 6px;"
-        "  padding: 8px 24px;"
+        "  background-color: #ffffff;"
+        "  color: #374151;"
+        "  border: 1px solid #c4ccd6;"
+        "  border-radius: 3px;"
+        "  padding: 7px 24px;"
         "  font-size: 13px;"
         "  min-width: 80px;"
         "}"
         "QPushButton:hover {"
-        "  background-color: #334155;"
-        "  color: #e0e0e0;"
+        "  background-color: #f2f5f9;"
+        "  border-color: #a9b6c6;"
         "}"
         "QPushButton:disabled {"
-        "  color: #475569;"
+        "  background-color: #f0f2f5;"
+        "  border-color: #dfe4ea;"
+        "  color: #a0a8b3;"
         "}"
     );
     m_retryBtn->setEnabled(false);
@@ -181,21 +189,23 @@ void MainWindow::setupUI() {
     m_closeBtn = new QPushButton("关闭", this);
     m_closeBtn->setStyleSheet(
         "QPushButton {"
-        "  background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #3b82f6, stop:1 #8b5cf6);"
-        "  color: white;"
-        "  border: none;"
-        "  border-radius: 6px;"
-        "  padding: 8px 24px;"
+        "  background-color: #245a9a;"
+        "  color: #ffffff;"
+        "  border: 1px solid #245a9a;"
+        "  border-radius: 3px;"
+        "  padding: 7px 24px;"
         "  font-size: 13px;"
-        "  font-weight: bold;"
+        "  font-weight: 600;"
         "  min-width: 80px;"
         "}"
         "QPushButton:hover {"
-        "  background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #2563eb, stop:1 #7c3aed);"
+        "  background-color: #1d4a80;"
+        "  border-color: #1d4a80;"
         "}"
         "QPushButton:disabled {"
-        "  background-color: #1e293b;"
-        "  color: #475569;"
+        "  background-color: #e8ebef;"
+        "  border-color: #d8dee6;"
+        "  color: #9aa3ad;"
         "}"
     );
     m_closeBtn->setEnabled(false);
@@ -206,7 +216,7 @@ void MainWindow::setupUI() {
 
     setCentralWidget(central);
 
-    setStyleSheet("QMainWindow { background-color: #1a1a2e; }");
+    setStyleSheet("QMainWindow { background-color: #f4f6f8; } QWidget#central { background-color: #f4f6f8; }");
 }
 
 void MainWindow::startWork() {
@@ -246,7 +256,14 @@ void MainWindow::onLogMessage(const QString &msg, const QString &color) {
     if (msg.isEmpty()) {
         m_log->append("");
     } else {
-        m_log->append(QString("<span style='color:%1;'>%2</span>").arg(color).arg(msg.toHtmlEscaped()));
+        QString shown = color;
+        if (color == "#60a5fa") shown = "#1f4e9a";
+        else if (color == "#4ade80") shown = "#1b7a3d";
+        else if (color == "#f87171") shown = "#b42318";
+        else if (color == "#fbbf24") shown = "#9a6700";
+        else if (color == "#a0a0a0") shown = "#5b6573";
+        else if (color == "#e0e0e0") shown = "#1f2937";
+        m_log->append(QString("<span style='color:%1;'>%2</span>").arg(shown).arg(msg.toHtmlEscaped()));
     }
     QScrollBar *bar = m_log->verticalScrollBar();
     bar->setValue(bar->maximum());
