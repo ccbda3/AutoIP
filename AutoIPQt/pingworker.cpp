@@ -13,9 +13,12 @@
 #include <QVector>
 #include <QList>
 #include <QSet>
+#include <QHash>
+#include <QRegularExpression>
 #include <QRandomGenerator>
 #include <QElapsedTimer>
 #include <atomic>
+#include <thread>
 #include <vector>
 #include <cstring>
 
@@ -36,6 +39,7 @@ const QVector<NetProfile>& PingWorker::profiles() {
         cls.dns = QStringList() << "10.1.0.62";
         cls.scanFirst = 1; cls.scanLast = 253;
         cls.arpProbe = true;
+        cls.autoDetect = false;
         v.append(cls);
 
         NetProfile lab;
@@ -46,7 +50,19 @@ const QVector<NetProfile>& PingWorker::profiles() {
         lab.dns = QStringList() << "223.5.5.5" << "223.6.6.6";
         lab.scanFirst = 2; lab.scanLast = 253;
         lab.arpProbe = false;
+        lab.autoDetect = false;
         v.append(lab);
+
+        NetProfile autoP;
+        autoP.name = QStringLiteral("自动探测");
+        autoP.ip0 = 0; autoP.ip1 = 0; autoP.ip2 = 0;
+        autoP.mask0 = 0; autoP.mask1 = 0; autoP.mask2 = 0; autoP.mask3 = 0;
+        autoP.gw0 = 0; autoP.gw1 = 0; autoP.gw2 = 0; autoP.gw3 = 0;
+        autoP.dns = QStringList();
+        autoP.scanFirst = 0; autoP.scanLast = 0;
+        autoP.arpProbe = false;
+        autoP.autoDetect = true;
+        v.append(autoP);
 
         return v;
     }();
@@ -119,7 +135,7 @@ static bool sameMac(const BYTE a[6], const BYTE b[6]) {
 }
 
 // 取一张适配器地址表，返回第一条匹配名字的条目
-static bool findAdapter(const QString &name, DWORD &ifIndex, BYTE mac[8], ULONG &macLen) {
+static bool findAdapter(const QString &name, DWORD &ifIndex, BYTE mac[8], ULONG &macLen, QString *pcapDev = nullptr, QString *guid = nullptr) {
     ULONG size = 16 * 1024;
     std::vector<BYTE> buf(size);
     auto *addrs = reinterpret_cast<IP_ADAPTER_ADDRESSES *>(buf.data());
@@ -138,6 +154,15 @@ static bool findAdapter(const QString &name, DWORD &ifIndex, BYTE mac[8], ULONG 
         if (macLen > 8) macLen = 8;
         memset(mac, 0, 8);
         memcpy(mac, a->PhysicalAddress, macLen);
+        QString adapterName = QString::fromLatin1(a->AdapterName);
+        if (pcapDev) {
+            if (adapterName.startsWith("\\Device\\NPF_")) *pcapDev = adapterName;
+            else *pcapDev = "\\Device\\NPF_" + adapterName;
+        }
+        if (guid) {
+            int p = adapterName.indexOf('{');
+            if (p >= 0) *guid = adapterName.mid(p);
+        }
         return true;
     }
     return false;
@@ -166,6 +191,11 @@ void PingWorker::setProfile(const NetProfile &profile) {
 }
 
 QString PingWorker::configSummary(const NetProfile &profile) {
+    if (profile.autoDetect) {
+        return QString("环境: %1  |  适配器: %2\n自动检测 DHCP 或静态配置，探测成功后自动配置网卡")
+            .arg(profile.name)
+            .arg(QString::fromUtf8(ADAPTER_NAME));
+    }
     auto ip = [](int a, int b, int c, int d) {
         return QString("%1.%2.%3.%4").arg(a).arg(b).arg(c).arg(d);
     };
@@ -187,8 +217,8 @@ void PingWorker::answer(bool keep) {
 
 // ---------------- 探测 ----------------
 
-bool PingWorker::queryAdapter(const QString &name, DWORD &ifIndex, BYTE mac[8], ULONG &macLen) {
-    return findAdapter(name, ifIndex, mac, macLen);
+bool PingWorker::queryAdapter(const QString &name, DWORD &ifIndex, BYTE mac[8], ULONG &macLen, QString *pcapDev, QString *guid) {
+    return findAdapter(name, ifIndex, mac, macLen, pcapDev, guid);
 }
 
 // 关键修复：SendARP 会先查本机邻居表，命中就返回旧 MAC 且一个包都不发。
@@ -470,9 +500,673 @@ int PingWorker::verifyBaidu() {
     return got;
 }
 
+namespace {
+
+struct PcapHdr { unsigned int tsSec; unsigned int tsUsec; unsigned int caplen; unsigned int len; };
+typedef void* (*PcapOpenLiveFn)(const char*, int, int, int, char*);
+typedef int (*PcapSendPacketFn)(void*, const unsigned char*, int);
+typedef int (*PcapNextExFn)(void*, PcapHdr**, const unsigned char**);
+typedef int (*PcapSetNonblockFn)(void*, int, char*);
+typedef void (*PcapCloseFn)(void*);
+
+struct PcapApi {
+    HMODULE mod = nullptr;
+    PcapOpenLiveFn openLive = nullptr;
+    PcapSendPacketFn sendPacket = nullptr;
+    PcapNextExFn nextEx = nullptr;
+    PcapSetNonblockFn setNonblock = nullptr;
+    PcapCloseFn closeHandle = nullptr;
+
+    bool load() {
+        HMODULE m = LoadLibraryW(L"wpcap.dll");
+        if (!m) m = LoadLibraryW(L"C:\\Windows\\System32\\Npcap\\wpcap.dll");
+        if (!m) return false;
+        mod = m;
+        openLive = reinterpret_cast<PcapOpenLiveFn>(GetProcAddress(m, "pcap_open_live"));
+        sendPacket = reinterpret_cast<PcapSendPacketFn>(GetProcAddress(m, "pcap_sendpacket"));
+        nextEx = reinterpret_cast<PcapNextExFn>(GetProcAddress(m, "pcap_next_ex"));
+        setNonblock = reinterpret_cast<PcapSetNonblockFn>(GetProcAddress(m, "pcap_setnonblock"));
+        closeHandle = reinterpret_cast<PcapCloseFn>(GetProcAddress(m, "pcap_close"));
+        return openLive && sendPacket && nextEx && setNonblock && closeHandle;
+    }
+};
+
+struct GatewayHit { QString ip; QString mac; };
+
+static bool parseIpBytes(const QString &ip, unsigned char out[4]) {
+    unsigned int a, b, c, d;
+    if (sscanf(ip.toLatin1().constData(), "%u.%u.%u.%u", &a, &b, &c, &d) != 4) return false;
+    if (a > 255 || b > 255 || c > 255 || d > 255) return false;
+    out[0] = static_cast<unsigned char>(a);
+    out[1] = static_cast<unsigned char>(b);
+    out[2] = static_cast<unsigned char>(c);
+    out[3] = static_cast<unsigned char>(d);
+    return true;
+}
+
+static QString bytesToIp(const unsigned char b[4]) {
+    return QString("%1.%2.%3.%4").arg(b[0]).arg(b[1]).arg(b[2]).arg(b[3]);
+}
+
+static bool isUsableUnicastIp(const unsigned char b[4]) {
+    if (b[0] == 0 || b[0] == 127 || b[0] >= 224) return false;
+    if (b[0] == 169 && b[1] == 254) return false;
+    return true;
+}
+
+static QString prefixToMaskString(unsigned long prefix) {
+    if (prefix == 0 || prefix > 32) prefix = 24;
+    unsigned long m = (prefix == 32) ? 0xFFFFFFFFUL : ((~0UL << (32 - prefix)) & 0xFFFFFFFFUL);
+    return QString("%1.%2.%3.%4").arg((m >> 24) & 255).arg((m >> 16) & 255).arg((m >> 8) & 255).arg(m & 255);
+}
+
+static bool probeDnsServer(const QString &server) {
+    static bool wsaReady = false;
+    if (!wsaReady) {
+        WSADATA wsa;
+        if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return false;
+        wsaReady = true;
+    }
+    SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (s == INVALID_SOCKET) return false;
+    DWORD timeout = 900;
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout));
+    unsigned char q[64];
+    memset(q, 0, sizeof(q));
+    q[0] = 0x12; q[1] = 0x34; q[2] = 0x01; q[3] = 0x00; q[5] = 1;
+    int p = 12;
+    const char *seg = "www.baidu.com";
+    while (*seg) {
+        const char *dot = strchr(seg, '.');
+        int len = dot ? int(dot - seg) : int(strlen(seg));
+        q[p++] = static_cast<unsigned char>(len);
+        memcpy(q + p, seg, len);
+        p += len;
+        if (!dot) break;
+        seg = dot + 1;
+    }
+    q[p++] = 0;
+    q[p++] = 0; q[p++] = 1;
+    q[p++] = 0; q[p++] = 1;
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(53);
+    addr.sin_addr.s_addr = inet_addr(server.toLatin1().constData());
+    if (addr.sin_addr.s_addr == INADDR_NONE) {
+        closesocket(s);
+        return false;
+    }
+    int sent = sendto(s, reinterpret_cast<const char*>(q), p, 0, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+    bool ok = false;
+    if (sent == p) {
+        unsigned char resp[512];
+        int n = recvfrom(s, reinterpret_cast<char*>(resp), sizeof(resp), 0, nullptr, nullptr);
+        if (n >= 12 && resp[0] == 0x12 && resp[1] == 0x34 && (resp[3] & 0x0F) == 0) ok = true;
+    }
+    closesocket(s);
+    return ok;
+}
+
+static bool readAdapterConfig(DWORD ifIndex, QString &ip, QString &mask, QString &gw, QStringList &dns) {
+    ULONG size = 32 * 1024;
+    std::vector<BYTE> buf(size);
+    auto *addrs = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data());
+    ULONG ret = GetAdaptersAddresses(AF_INET, GAA_FLAG_INCLUDE_PREFIX | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST, nullptr, addrs, &size);
+    if (ret == ERROR_BUFFER_OVERFLOW) {
+        buf.resize(size);
+        addrs = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data());
+        ret = GetAdaptersAddresses(AF_INET, GAA_FLAG_INCLUDE_PREFIX | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST, nullptr, addrs, &size);
+    }
+    if (ret != NO_ERROR) return false;
+    for (auto *a = addrs; a; a = a->Next) {
+        if (a->IfIndex != ifIndex) continue;
+        for (auto *u = a->FirstUnicastAddress; u; u = u->Next) {
+            if (!u->Address.lpSockaddr || u->Address.lpSockaddr->sa_family != AF_INET) continue;
+            auto *sin = reinterpret_cast<sockaddr_in*>(u->Address.lpSockaddr);
+            unsigned char b[4];
+            memcpy(b, &sin->sin_addr.s_addr, 4);
+            if (!isUsableUnicastIp(b)) continue;
+            ip = bytesToIp(b);
+            mask = prefixToMaskString(u->OnLinkPrefixLength);
+            break;
+        }
+        if (ip.isEmpty()) return false;
+        for (auto *g = a->FirstGatewayAddress; g; g = g->Next) {
+            if (!g->Address.lpSockaddr || g->Address.lpSockaddr->sa_family != AF_INET) continue;
+            auto *sin = reinterpret_cast<sockaddr_in*>(g->Address.lpSockaddr);
+            unsigned char b[4];
+            memcpy(b, &sin->sin_addr.s_addr, 4);
+            gw = bytesToIp(b);
+            break;
+        }
+        for (auto *d = a->FirstDnsServerAddress; d; d = d->Next) {
+            if (!d->Address.lpSockaddr || d->Address.lpSockaddr->sa_family != AF_INET) continue;
+            auto *sin = reinterpret_cast<sockaddr_in*>(d->Address.lpSockaddr);
+            unsigned char b[4];
+            memcpy(b, &sin->sin_addr.s_addr, 4);
+            dns << bytesToIp(b);
+        }
+        return !gw.isEmpty();
+    }
+    return false;
+}
+
+static QStringList passiveSniff(PcapApi &api, const QString &dev, const QByteArray &localMac, int seconds, const std::atomic<bool> *cancelled, const std::atomic<bool> *stopFlag) {
+    QStringList result;
+    if (!api.mod || dev.isEmpty()) return result;
+    char err[256] = {0};
+    void *h = api.openLive(dev.toLatin1().constData(), 65536, 1, 20, err);
+    if (!h) return result;
+    char eb[256] = {0};
+    api.setNonblock(h, 1, eb);
+    QSet<QString> hosts;
+    QElapsedTimer timer;
+    timer.start();
+    while (timer.elapsed() < seconds * 1000 && !cancelled->load() && !stopFlag->load()) {
+        PcapHdr *hdr = nullptr;
+        const unsigned char *data = nullptr;
+        int r = api.nextEx(h, &hdr, &data);
+        if (r == 1 && hdr && data) {
+            unsigned int len = hdr->caplen;
+            if (len >= 14 && memcmp(data + 6, localMac.constData(), 6) != 0) {
+                unsigned short etype = (static_cast<unsigned short>(data[12]) << 8) | data[13];
+                const unsigned char *src = nullptr;
+                if (etype == 0x0806 && len >= 42) {
+                    unsigned short op = (static_cast<unsigned short>(data[20]) << 8) | data[21];
+                    if (op == 1 || op == 2) src = data + 28;
+                } else if (etype == 0x0800 && len >= 34) {
+                    src = data + 26;
+                }
+                if (src && isUsableUnicastIp(src)) hosts.insert(bytesToIp(src));
+            }
+        } else {
+            Sleep(3);
+        }
+    }
+    api.closeHandle(h);
+    result = hosts.values();
+    return result;
+}
+
+static void sendArpProbeBatch(PcapApi &api, void *h, const QByteArray &localMac, const QStringList &batch) {
+    for (const QString &ip : batch) {
+        unsigned char t[4];
+        if (!parseIpBytes(ip, t)) continue;
+        unsigned char spa[4] = { t[0], t[1], t[2], static_cast<unsigned char>(t[3] == 222 ? 223 : 222) };
+        unsigned char frame[42];
+        memset(frame, 0xff, 6);
+        memcpy(frame + 6, localMac.constData(), 6);
+        frame[12] = 0x08; frame[13] = 0x06;
+        frame[14] = 0x00; frame[15] = 0x01;
+        frame[16] = 0x08; frame[17] = 0x00;
+        frame[18] = 6; frame[19] = 4;
+        frame[20] = 0x00; frame[21] = 0x01;
+        memcpy(frame + 22, localMac.constData(), 6);
+        memcpy(frame + 28, spa, 4);
+        memcpy(frame + 38, t, 4);
+        api.sendPacket(h, frame, sizeof(frame));
+    }
+}
+
+static QList<GatewayHit> drainArpReplies(PcapApi &api, void *h, const QByteArray &localMac, const QStringList &batch, int drainMs, const std::atomic<bool> *cancelled) {
+    QList<GatewayHit> hits;
+    QSet<QString> candidates;
+    for (const QString &ip : batch) candidates.insert(ip);
+    QHash<QString, QString> found;
+    QElapsedTimer timer;
+    timer.start();
+    while (timer.elapsed() < drainMs && !cancelled->load()) {
+        PcapHdr *hdr = nullptr;
+        const unsigned char *data = nullptr;
+        int r = api.nextEx(h, &hdr, &data);
+        if (r == 1 && hdr && data) {
+            unsigned int len = hdr->caplen;
+            if (len >= 42 && memcmp(data, localMac.constData(), 6) == 0 && data[12] == 0x08 && data[13] == 0x06) {
+                unsigned short op = (static_cast<unsigned short>(data[20]) << 8) | data[21];
+                if (op == 2) {
+                    QString sip = bytesToIp(data + 28);
+                    if (candidates.contains(sip) && !found.contains(sip)) {
+                        QString mac = QString("%1:%2:%3:%4:%5:%6")
+                            .arg(data[22], 2, 16, QChar('0')).arg(data[23], 2, 16, QChar('0'))
+                            .arg(data[24], 2, 16, QChar('0')).arg(data[25], 2, 16, QChar('0'))
+                            .arg(data[26], 2, 16, QChar('0')).arg(data[27], 2, 16, QChar('0'))
+                            .toUpper();
+                        found.insert(sip, mac);
+                    }
+                }
+            }
+        } else {
+            Sleep(1);
+        }
+    }
+    for (const QString &ip : batch) {
+        if (found.contains(ip)) {
+            GatewayHit gh;
+            gh.ip = ip;
+            gh.mac = found.value(ip);
+            hits.append(gh);
+        }
+    }
+    return hits;
+}
+
+static QSet<QString> allLocalIPv4() {
+    QSet<QString> ips;
+    ULONG size = 32 * 1024;
+    std::vector<BYTE> buf(size);
+    auto *addrs = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data());
+    ULONG ret = GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST, nullptr, addrs, &size);
+    if (ret == ERROR_BUFFER_OVERFLOW) {
+        buf.resize(size);
+        addrs = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data());
+        ret = GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST, nullptr, addrs, &size);
+    }
+    if (ret != NO_ERROR) return ips;
+    for (auto *a = addrs; a; a = a->Next) {
+        for (auto *u = a->FirstUnicastAddress; u; u = u->Next) {
+            if (!u->Address.lpSockaddr || u->Address.lpSockaddr->sa_family != AF_INET) continue;
+            auto *sin = reinterpret_cast<sockaddr_in*>(u->Address.lpSockaddr);
+            unsigned char b[4];
+            memcpy(b, &sin->sin_addr.s_addr, 4);
+            ips.insert(bytesToIp(b));
+        }
+    }
+    return ips;
+}
+
+static QString regString(HKEY key, const wchar_t *name) {
+    DWORD type = 0;
+    DWORD size = 0;
+    if (RegQueryValueExW(key, name, nullptr, &type, nullptr, &size) != ERROR_SUCCESS) return QString();
+    if (size == 0) return QString();
+    std::vector<wchar_t> buf(size / sizeof(wchar_t) + 1, 0);
+    if (RegQueryValueExW(key, name, nullptr, &type, reinterpret_cast<LPBYTE>(buf.data()), &size) != ERROR_SUCCESS) return QString();
+    if (type == REG_SZ) return QString::fromWCharArray(buf.data());
+    return QString();
+}
+
+static QStringList regMultiString(HKEY key, const wchar_t *name) {
+    QStringList out;
+    DWORD type = 0;
+    DWORD size = 0;
+    if (RegQueryValueExW(key, name, nullptr, &type, nullptr, &size) != ERROR_SUCCESS) return out;
+    if (type != REG_MULTI_SZ || size < sizeof(wchar_t)) return out;
+    std::vector<wchar_t> buf(size / sizeof(wchar_t) + 2, 0);
+    if (RegQueryValueExW(key, name, nullptr, &type, reinterpret_cast<LPBYTE>(buf.data()), &size) != ERROR_SUCCESS) return out;
+    const wchar_t *p = buf.data();
+    while (*p) {
+        QString s = QString::fromWCharArray(p);
+        if (!s.isEmpty()) out << s;
+        p += s.length() + 1;
+    }
+    return out;
+}
+
+static void readRegistryHints(const QString &guid, QStringList &gatewayHints, QStringList &dnsHints, QStringList &subnetHints) {
+    if (guid.isEmpty()) return;
+    QString path = "SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters\\Interfaces\\" + guid;
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, reinterpret_cast<LPCWSTR>(path.utf16()), 0, KEY_READ, &key) != ERROR_SUCCESS) return;
+
+    DWORD type = 0, size = 0;
+    if (RegQueryValueExW(key, L"DhcpGatewayHardware", nullptr, &type, nullptr, &size) == ERROR_SUCCESS && type == REG_BINARY && size >= 4) {
+        std::vector<unsigned char> buf(size, 0);
+        DWORD got = size;
+        if (RegQueryValueExW(key, L"DhcpGatewayHardware", nullptr, &type, buf.data(), &got) == ERROR_SUCCESS && got >= 4)
+            gatewayHints << bytesToIp(buf.data());
+    }
+    for (const QString &g : regMultiString(key, L"DhcpDefaultGateway")) gatewayHints << g;
+    for (const QString &g : regMultiString(key, L"DefaultGateway")) gatewayHints << g;
+    QStringList nameServers;
+    nameServers << regString(key, L"DhcpNameServer") << regString(key, L"NameServer");
+    for (const QString &name : nameServers) {
+        for (const QString &d : name.split(QRegularExpression("[\\s,]+"), Qt::SkipEmptyParts)) dnsHints << d;
+    }
+    QString dhcpIp = regString(key, L"DhcpIPAddress");
+    if (!dhcpIp.isEmpty()) {
+        unsigned char b[4];
+        if (parseIpBytes(dhcpIp, b)) subnetHints << bytesToIp(b);
+    }
+    for (const QString &ip : regMultiString(key, L"IPAddress")) {
+        unsigned char b[4];
+        if (parseIpBytes(ip, b)) subnetHints << bytesToIp(b);
+    }
+    RegCloseKey(key);
+}
+
+}
+
+bool PingWorker::applyStaticConfig(const QString &ip, const QString &mask, const QString &gw, const QStringList &dnsServers) {
+    QString addrCmd = QString("netsh interface ip set address name=\"%1\" source=static addr=%2 mask=%3 gateway=%4 gwmetric=1")
+        .arg(QString::fromUtf8(ADAPTER_NAME)).arg(ip).arg(mask).arg(gw);
+    bool ok = runNetsh(addrCmd);
+    emit logMessage(QString("设置IP: %1").arg(ok ? "成功" : "失败"), ok ? "#4ade80" : "#f87171");
+    if (!dnsServers.isEmpty()) {
+        QString dnsCmd = QString("netsh interface ip set dns name=\"%1\" source=static addr=%2 register=primary")
+            .arg(QString::fromUtf8(ADAPTER_NAME)).arg(dnsServers.at(0));
+        runNetsh(dnsCmd);
+        for (int i = 1; i < dnsServers.size(); ++i) {
+            QString addCmd = QString("netsh interface ip add dns name=\"%1\" addr=%2 index=%3")
+                .arg(QString::fromUtf8(ADAPTER_NAME)).arg(dnsServers.at(i)).arg(i + 1);
+            runNetsh(addCmd);
+        }
+        emit logMessage(QString("设置DNS: 完成 (%1)").arg(dnsServers.join(", ")), "#4ade80");
+    }
+    return ok;
+}
+
+bool PingWorker::tryDhcp(QString &ip, QString &mask, QString &gw, QStringList &dns) {
+    emit logMessage("步骤 1/3: 尝试 DHCP 自动获取...", "#60a5fa");
+    emit progress(10, "尝试 DHCP");
+    runNetsh(QString("netsh interface ip set address name=\"%1\" source=dhcp").arg(QString::fromUtf8(ADAPTER_NAME)));
+    runNetsh(QString("netsh interface ip set dns name=\"%1\" source=dhcp").arg(QString::fromUtf8(ADAPTER_NAME)));
+    DWORD ifIndex = 0;
+    BYTE mac[8] = {0};
+    ULONG macLen = 0;
+    if (!queryAdapter(QString::fromUtf8(ADAPTER_NAME), ifIndex, mac, macLen)) return false;
+    QElapsedTimer timer;
+    timer.start();
+    const int timeoutMs = 5000;
+    while (timer.elapsed() < timeoutMs && !m_cancelled.load()) {
+        QString tip, tmask, tgw;
+        QStringList tdns;
+        if (readAdapterConfig(ifIndex, tip, tmask, tgw, tdns)) {
+            ip = tip; mask = tmask; gw = tgw; dns = tdns;
+            emit logMessage(QString("DHCP 已获取: IP %1  掩码 %2  网关 %3").arg(ip).arg(mask).arg(gw), "#4ade80");
+            if (!dns.isEmpty()) emit logMessage(QString("DHCP DNS: %1").arg(dns.join(", ")), "#a0a0a0");
+            return true;
+        }
+        emit progress(10 + int(timer.elapsed() * 15 / timeoutMs), QString("等待 DHCP 响应 %1 秒").arg(timer.elapsed() / 1000));
+        Sleep(500);
+    }
+    emit logMessage(QString("DHCP 在 %1 秒内无响应，判断为静态配置网络").arg(timeoutMs / 1000), "#fbbf24");
+    return false;
+}
+
+void PingWorker::runAutoDetect() {
+    emit logMessage("=== 自动探测启动 ===", "#60a5fa");
+    emit logMessage(QString("适配器: %1").arg(QString::fromUtf8(ADAPTER_NAME)), "#a0a0a0");
+
+    DWORD ifIndex = 0;
+    BYTE localMac[8] = {0};
+    ULONG localMacLen = 0;
+    QString pcapDev, guid;
+    if (!queryAdapter(QString::fromUtf8(ADAPTER_NAME), ifIndex, localMac, localMacLen, &pcapDev, &guid)) {
+        emit logMessage(QString("*** 找不到适配器 \"%1\" ***").arg(QString::fromUtf8(ADAPTER_NAME)), "#f87171");
+        emit progress(100, "失败");
+        emit done(false);
+        return;
+    }
+    QByteArray localMacBytes(reinterpret_cast<const char*>(localMac), 6);
+    emit logMessage(QString("适配器索引: %1  设备: %2").arg(ifIndex).arg(pcapDev), "#a0a0a0");
+
+    emit progress(8, "读取历史线索");
+    QStringList gatewayHints, dnsHints, subnetHints;
+    readRegistryHints(guid, gatewayHints, dnsHints, subnetHints);
+    {
+        QString cip, cmask, cgw;
+        QStringList cdns;
+        if (readAdapterConfig(ifIndex, cip, cmask, cgw, cdns)) {
+            if (!cgw.isEmpty()) gatewayHints << cgw;
+            for (const QString &d : cdns) dnsHints << d;
+            subnetHints << cip;
+        }
+    }
+    if (!gatewayHints.isEmpty()) emit logMessage(QString("历史网关线索: %1").arg(gatewayHints.join(", ")), "#a0a0a0");
+    if (!dnsHints.isEmpty()) emit logMessage(QString("历史 DNS 线索: %1").arg(dnsHints.join(", ")), "#a0a0a0");
+    if (!subnetHints.isEmpty()) emit logMessage(QString("历史地址线索: %1").arg(subnetHints.join(", ")), "#a0a0a0");
+
+    PcapApi api;
+    bool hasPcap = api.load();
+    if (!hasPcap) emit logMessage("未找到 Npcap/wpcap.dll，跳过被动嗅探与快速 ARP 探测", "#fbbf24");
+
+    QStringList sniffed;
+    std::atomic<bool> sniffStop{false};
+    std::thread sniffThread;
+    if (hasPcap) {
+        emit logMessage("后台被动监听网内广播 3 秒，同时尝试 DHCP...", "#a0a0a0");
+        sniffThread = std::thread([&]() {
+            sniffed = passiveSniff(api, pcapDev, localMacBytes, 3, &m_cancelled, &sniffStop);
+        });
+    }
+
+    QString ip, mask, gw;
+    QStringList dns;
+    bool dhcpOk = tryDhcp(ip, mask, gw, dns);
+    if (hasPcap) {
+        sniffStop.store(true);
+        if (sniffThread.joinable()) sniffThread.join();
+    }
+    if (!sniffed.isEmpty()) emit logMessage(QString("嗅探到主机: %1").arg(sniffed.join(", ")), "#a0a0a0");
+    else if (hasPcap) emit logMessage("未嗅探到其他主机广播", "#a0a0a0");
+
+    if (dhcpOk) {
+        emit logMessage("验证 DHCP 配置连通性...", "#a0a0a0");
+        emit progress(88, "验证外网稳定性");
+        int replies = pingCount(inet_addr(VERIFY_HOST_IP), 5, 1000, 250);
+        int lost = 5 - replies;
+        emit logMessage(QString("外网验证: 收到 %1/%2 (丢 %3)").arg(replies).arg(5).arg(lost), lost == 0 ? "#4ade80" : "#fbbf24");
+        emit logMessage("\n=== 自动探测完成 ===", "#4ade80");
+        emit logMessage("方式: DHCP 自动获取", "#4ade80");
+        emit logMessage(QString("新IP:  %1").arg(ip), "#4ade80");
+        emit logMessage(QString("掩码:  %1").arg(mask), "#4ade80");
+        emit logMessage(QString("网关:  %1").arg(gw), "#4ade80");
+        emit logMessage(QString("DNS:   %1").arg(dns.isEmpty() ? QString("无") : dns.join(", ")), "#4ade80");
+        emit progress(100, "完成");
+        emit done(true);
+        return;
+    }
+    if (m_cancelled.load()) {
+        emit done(false);
+        return;
+    }
+
+    emit logMessage("", "#a0a0a0");
+    emit logMessage("步骤 2/3: 静态网络探测", "#60a5fa");
+    emit progress(30, "汇总候选网关");
+
+    QSet<QString> localIps = allLocalIPv4();
+    QStringList candidates;
+    QSet<QString> seenGw;
+    QHash<QString, QString> sourceOf;
+    auto addGw = [&](const QString &g, const QString &src) {
+        unsigned char b[4];
+        if (!parseIpBytes(g, b)) return;
+        if (b[0] == 0 || b[0] >= 224) return;
+        if (localIps.contains(g)) return;
+        if (seenGw.contains(g)) return;
+        seenGw.insert(g);
+        candidates << g;
+        sourceOf.insert(g, src);
+    };
+    auto addSubnetGateways = [&](const QString &hostIp, const QString &src) {
+        unsigned char b[4];
+        if (!parseIpBytes(hostIp, b)) return;
+        addGw(QString("%1.%2.%3.1").arg(b[0]).arg(b[1]).arg(b[2]), src);
+        addGw(QString("%1.%2.%3.254").arg(b[0]).arg(b[1]).arg(b[2]), src);
+    };
+
+    for (const QString &h : sniffed) addSubnetGateways(h, "嗅探推断");
+    for (const QString &g : gatewayHints) addGw(g, "历史配置");
+    for (const QString &h : subnetHints) addSubnetGateways(h, "历史网段");
+    int priorityCount = candidates.size();
+
+    for (int i = 0; i < 256; ++i) {
+        addGw(QString("192.168.%1.1").arg(i), "常见私网");
+        addGw(QString("192.168.%1.254").arg(i), "常见私网");
+    }
+    for (int i = 16; i < 32; ++i) {
+        for (int j = 0; j < 256; ++j) {
+            addGw(QString("172.%1.%2.1").arg(i).arg(j), "常见私网");
+            addGw(QString("172.%1.%2.254").arg(i).arg(j), "常见私网");
+        }
+    }
+    int beforeTen = candidates.size();
+    for (int i = 0; i < 256; ++i) {
+        for (int j = 0; j < 256; ++j) {
+            addGw(QString("10.%1.%2.1").arg(i).arg(j), "10网段");
+            addGw(QString("10.%1.%2.254").arg(i).arg(j), "10网段");
+        }
+    }
+    emit logMessage(QString("候选网关: 共 %1 个 (嗅探/历史 %2, 192.168/172段 %3, 10段 %4)")
+                        .arg(candidates.size()).arg(priorityCount)
+                        .arg(beforeTen - priorityCount).arg(candidates.size() - beforeTen), "#a0a0a0");
+
+    auto tryGateway = [&](const QString &candGw) -> bool {
+        emit logMessage(QString("\n>> 尝试候选网关: %1 (%2)").arg(candGw).arg(sourceOf.value(candGw)), "#60a5fa");
+        for (int round = 0; round < 3; ++round) {
+            if (m_cancelled.load()) return false;
+            unsigned char c[4];
+            if (!parseIpBytes(candGw, c)) return false;
+            int last = 0;
+            for (int k = 0; k < 20; ++k) {
+                last = 2 + int(QRandomGenerator::global()->bounded(252));
+                if (last != c[3] && last != 1 && last != 254) break;
+            }
+            QString tip = QString("%1.%2.%3.%4").arg(c[0]).arg(c[1]).arg(c[2]).arg(last);
+            if (!applyStaticConfig(tip, "255.255.255.0", candGw, QStringList())) return false;
+            DWORD tIp = inet_addr(tip.toLatin1().constData());
+            DWORD gIp = inet_addr(candGw.toLatin1().constData());
+            if (!waitForAddress(tIp, SETTLE_MAX_MS)) {
+                emit logMessage("地址未生效", "#f87171");
+                return false;
+            }
+            bool conflict = false;
+            bool ready = waitUntilReady(tIp, gIp, ifIndex, 8000, conflict);
+            if (conflict) {
+                emit logMessage("地址冲突，换一个IP重试", "#fbbf24");
+                continue;
+            }
+            if (!ready) return false;
+            int r = pingCount(inet_addr("223.5.5.5"), 3, 900, 250);
+            emit logMessage(QString("外网连通测试: %1/3").arg(r), r >= 2 ? "#4ade80" : "#fbbf24");
+            if (r < 2) return false;
+
+            QStringList dnsCandidates;
+            for (const QString &d : dnsHints) dnsCandidates << d;
+            dnsCandidates << candGw << "223.5.5.5" << "223.6.6.6" << "114.114.114.114" << "119.29.29.29" << "8.8.8.8" << "1.1.1.1";
+            QStringList workingDns;
+            QSet<QString> triedDns;
+            for (const QString &d : dnsCandidates) {
+                if (m_cancelled.load()) break;
+                if (triedDns.contains(d)) continue;
+                triedDns.insert(d);
+                emit logMessage(QString("测试 DNS %1 ...").arg(d), "#a0a0a0");
+                if (probeDnsServer(d)) {
+                    workingDns << d;
+                    emit logMessage(QString("DNS %1 可用").arg(d), "#4ade80");
+                    if (workingDns.size() >= 2) break;
+                }
+            }
+            if (workingDns.isEmpty()) {
+                emit logMessage("没有可用 DNS", "#fbbf24");
+                return false;
+            }
+            {
+                QString dnsCmd = QString("netsh interface ip set dns name=\"%1\" source=static addr=%2 register=primary")
+                    .arg(QString::fromUtf8(ADAPTER_NAME)).arg(workingDns.at(0));
+                runNetsh(dnsCmd);
+                for (int i = 1; i < workingDns.size(); ++i) {
+                    QString addCmd = QString("netsh interface ip add dns name=\"%1\" addr=%2 index=%3")
+                        .arg(QString::fromUtf8(ADAPTER_NAME)).arg(workingDns.at(i)).arg(i + 1);
+                    runNetsh(addCmd);
+                }
+                emit logMessage(QString("设置DNS: 完成 (%1)").arg(workingDns.join(", ")), "#4ade80");
+            }
+            flushDns();
+            emit progress(88, "验证外网稳定性");
+            emit logMessage("验证稳定性: 外网 5 包...", "#fbbf24");
+            int replies = pingCount(inet_addr(VERIFY_HOST_IP), 5, 1000, 250);
+            int lost = 5 - replies;
+            emit logMessage(QString("外网验证: 收到 %1/5 (丢 %2)").arg(replies).arg(lost), lost == 0 ? "#4ade80" : "#fbbf24");
+            if (replies >= 4) {
+                emit logMessage("\n=== 自动探测完成 ===", "#4ade80");
+                emit logMessage("方式: 静态 (DHCP 无响应)", "#4ade80");
+                emit logMessage(QString("新IP:  %1").arg(tip), "#4ade80");
+                emit logMessage("掩码:  255.255.255.0", "#4ade80");
+                emit logMessage(QString("网关:  %1").arg(candGw), "#4ade80");
+                emit logMessage(QString("DNS:   %1").arg(workingDns.join(", ")), "#4ade80");
+                emit progress(100, "完成");
+                return true;
+            }
+            return false;
+        }
+        return false;
+    };
+
+    bool found = false;
+    if (hasPcap) {
+        char err[256] = {0};
+        void *h = api.openLive(pcapDev.toLatin1().constData(), 65536, 1, 20, err);
+        if (!h) {
+            emit logMessage("打开抓包设备失败，改用 SendARP 探测", "#fbbf24");
+            hasPcap = false;
+        } else {
+            char eb[256] = {0};
+            api.setNonblock(h, 1, eb);
+            const int RAW_BATCH = 128;
+            const int DRAIN_MS = 120;
+            int total = candidates.size();
+            for (int start = 0; start < total; start += RAW_BATCH) {
+                if (m_cancelled.load()) break;
+                QStringList batch;
+                for (int k = start; k < total && k < start + RAW_BATCH; ++k) batch << candidates.at(k);
+                sendArpProbeBatch(api, h, localMacBytes, batch);
+                QList<GatewayHit> hits = drainArpReplies(api, h, localMacBytes, batch, DRAIN_MS, &m_cancelled);
+                if (!hits.isEmpty()) {
+                    for (const GatewayHit &hit : hits) {
+                        emit logMessage(QString("ARP 响应: %1  MAC %2").arg(hit.ip).arg(hit.mac), "#4ade80");
+                        if (tryGateway(hit.ip)) { found = true; break; }
+                        if (m_cancelled.load()) break;
+                    }
+                    if (found) break;
+                }
+                if (start % (RAW_BATCH * 8) == 0) {
+                    emit progress(35 + int(static_cast<long long>(start) * 40 / total),
+                                  QString("探测网关候选 %1/%2").arg(start + batch.size()).arg(total));
+                    if (start > 0 && start % (RAW_BATCH * 24) == 0)
+                        emit logMessage(QString("已探测候选网关 %1/%2...").arg(start + batch.size()).arg(total), "#a0a0a0");
+                }
+            }
+            api.closeHandle(h);
+        }
+    }
+
+    if (!found && !hasPcap && !m_cancelled.load()) {
+        emit logMessage("使用系统 SendARP 探测候选网关（较慢）...", "#fbbf24");
+        int limit = qMin(candidates.size(), 512);
+        for (int i = 0; i < limit && !m_cancelled.load(); ++i) {
+            DWORD gip = inet_addr(candidates.at(i).toLatin1().constData());
+            purgeNeighbor(ifIndex, gip);
+            BYTE mac[6] = {0};
+            if (arpProbe(gip, mac)) {
+                emit logMessage(QString("ARP 响应: %1  MAC %2").arg(candidates.at(i)).arg(macToString(mac)), "#4ade80");
+                if (tryGateway(candidates.at(i))) { found = true; break; }
+            }
+            if (i % 16 == 0) emit progress(35 + int(static_cast<long long>(i) * 40 / limit),
+                                           QString("SendARP 探测 %1/%2").arg(i + 1).arg(limit));
+        }
+    }
+
+    if (!found) {
+        if (!m_cancelled.load()) {
+            emit logMessage("\n*** 未找到可用静态配置 ***", "#f87171");
+            emit logMessage("可能原因: 端口需要认证/绑定、网关不响应 ARP、或需要手动配置", "#fbbf24");
+        }
+        emit progress(100, "失败");
+        emit done(false);
+    } else {
+        emit done(true);
+    }
+}
+
 // ------------------------------------------------------------------
 
 void PingWorker::run() {
+    if (m_profile.autoDetect) {
+        runAutoDetect();
+        return;
+    }
     emit logMessage("=== 自动设IP 启动 ===", "#60a5fa");
     emit logMessage(QString("环境: %1").arg(m_profile.name), "#60a5fa");
     emit logMessage(QString("适配器: %1").arg(QString::fromUtf8(ADAPTER_NAME)), "#a0a0a0");

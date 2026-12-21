@@ -18,6 +18,7 @@ struct NetProfile {
     int scanFirst;
     int scanLast;
     bool arpProbe;
+    bool autoDetect;
 };
 
 class PingWorker : public QThread {
@@ -61,8 +62,12 @@ private:
 
     bool arpProbe(DWORD ip, BYTE mac[6]);
     int  pingCount(DWORD ip, int count, int timeoutMs, int intervalMs);
-    bool queryAdapter(const QString &name, DWORD &ifIndex, BYTE mac[8], ULONG &macLen);
+    bool queryAdapter(const QString &name, DWORD &ifIndex, BYTE mac[8], ULONG &macLen, QString *pcapDev = nullptr, QString *guid = nullptr);
     void purgeNeighbor(DWORD ifIndex, DWORD ip);
+
+    void runAutoDetect();
+    bool tryDhcp(QString &ip, QString &mask, QString &gw, QStringList &dns);
+    bool applyStaticConfig(const QString &ip, const QString &mask, const QString &gw, const QStringList &dnsServers);
 
     bool runNetsh(const QString &cmd);
     bool setIP(int newLast);
